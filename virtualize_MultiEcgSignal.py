@@ -223,16 +223,60 @@ class EcgPlotWidget(QWidget):
         self.show_raw = True
         self.show_filt = True
         self.on_zoom_changed = None
+        self.on_view_changed = None
 
     @property
     def visible_sample_count(self):
         return max(10, int(round(SAMPLE_RATE_HZ * self.window_seconds)))
+
+    @staticmethod
+    def _format_grid_step(seconds):
+        if seconds >= 1.0:
+            return f"{seconds:.2f} s"
+        ms = seconds * 1000.0
+        if abs(ms - round(ms)) < 1e-6:
+            return f"{int(round(ms))} ms"
+        return f"{ms:.1f} ms"
+
+    def get_display_metrics(self):
+        vis_max = self.visible_sample_count
+        raw_count = min(len(self.raw_samples_mv), vis_max) if self.show_raw else 0
+        filt_count = min(len(self.filt_samples_mv), vis_max) if self.show_filt else 0
+
+        split_channels = (
+            self.show_raw
+            and self.show_filt
+            and raw_count > 0
+            and filt_count > 0
+            and raw_count != filt_count
+        )
+        drawn_count = max(raw_count, filt_count)
+        drawn_seconds = drawn_count / SAMPLE_RATE_HZ
+        major_div_sec = self.window_seconds / 5.0
+        minor_div_sec = self.window_seconds / 25.0
+
+        return {
+            "vis_max": vis_max,
+            "raw_count": raw_count,
+            "filt_count": filt_count,
+            "drawn_count": drawn_count,
+            "drawn_seconds": drawn_seconds,
+            "window_seconds": self.window_seconds,
+            "major_div_text": self._format_grid_step(major_div_sec),
+            "minor_div_text": self._format_grid_step(minor_div_sec),
+            "split_channels": split_channels,
+        }
+
+    def _notify_view_changed(self):
+        if self.on_view_changed:
+            self.on_view_changed(self.get_display_metrics())
 
     def set_window_seconds(self, seconds):
         clamped = max(MIN_WINDOW_SECONDS, min(MAX_WINDOW_SECONDS, seconds))
         self.window_seconds = round(clamped, 2)
         if self.on_zoom_changed:
             self.on_zoom_changed(self.window_seconds)
+        self._notify_view_changed()
         self.update()
 
     def set_y_zoom(self, zoom):
@@ -283,15 +327,18 @@ class EcgPlotWidget(QWidget):
 
     def append_raw_samples(self, values_mv):
         self.raw_samples_mv.extend(values_mv)
+        self._notify_view_changed()
         self.update()
 
     def append_filt_samples(self, values_mv):
         self.filt_samples_mv.extend(values_mv)
+        self._notify_view_changed()
         self.update()
 
     def clear_samples(self):
         self.raw_samples_mv.clear()
         self.filt_samples_mv.clear()
+        self._notify_view_changed()
         self.update()
 
     @staticmethod
@@ -393,12 +440,12 @@ class EcgPlotWidget(QWidget):
                 f"{val:+.3f} mV",
             )
 
-        # Major vertical grid + X time labels
+        # Major vertical grid + X time labels (0.00s -> window_seconds left-to-right)
         x_ticks = 5
         for i in range(x_ticks + 1):
             frac = i / x_ticks
             x = plot_x + frac * plot_w
-            sec = -self.window_seconds + frac * self.window_seconds
+            sec = frac * self.window_seconds
 
             if 0 < i < x_ticks:
                 painter.setPen(major_pen)
@@ -441,11 +488,13 @@ class EcgPlotWidget(QWidget):
             has_drawn = True
 
         # Top-right overlay legend
-        legend_x = plot_x + plot_w - 220
+        legend_w = 210
+        legend_h = 44
+        legend_x = plot_x + plot_w - legend_w - 10
         legend_y = plot_y + 10
-        painter.fillRect(legend_x, legend_y, 210, 44, QColor(17, 22, 29, 210))
+        painter.fillRect(legend_x, legend_y, legend_w, legend_h, QColor(17, 22, 29, 210))
         painter.setPen(QPen(QColor("#3b4d63"), 1))
-        painter.drawRect(legend_x, legend_y, 210, 44)
+        painter.drawRect(legend_x, legend_y, legend_w, legend_h)
 
         painter.setPen(QPen(QColor("#ff9100"), 2.5))
         painter.drawLine(legend_x + 10, legend_y + 14, legend_x + 32, legend_y + 14)
@@ -456,6 +505,52 @@ class EcgPlotWidget(QWidget):
         painter.drawLine(legend_x + 10, legend_y + 32, legend_x + 32, legend_y + 32)
         painter.setPen(QColor("#00e5ff"))
         painter.drawText(legend_x + 40, legend_y + 24, 165, 16, Qt.AlignLeft | Qt.AlignVCenter, "FILT (P0.02 / AIN0)")
+
+        # Top-left overlay: visible ECG samples, displayed duration, and X grid scale
+        metrics = self.get_display_metrics()
+        if metrics["split_channels"]:
+            samples_line = (
+                f"Samples: RAW {metrics['raw_count']} | FILT {metrics['filt_count']} / {metrics['vis_max']}"
+            )
+        else:
+            samples_line = f"Samples: {metrics['drawn_count']} / {metrics['vis_max']} ({SAMPLE_RATE_HZ} Hz)"
+
+        info_lines = [
+            (
+                f"Time: {metrics['drawn_seconds']:.2f} s / {metrics['window_seconds']:.2f} s",
+                QColor("#e2e8f0"),
+            ),
+            (samples_line, QColor("#cbd5e1")),
+            (
+                f"Grid X: {metrics['major_div_text']}/div | {metrics['minor_div_text']}/sub",
+                QColor("#9fb0c3"),
+            ),
+        ]
+
+        fm = painter.fontMetrics()
+        max_text_w = max(fm.boundingRect(text).width() for text, _ in info_lines)
+        overlay_pad_x = 10
+        overlay_pad_y = 6
+        line_h = 16
+        overlay_w = max_text_w + 2 * overlay_pad_x + 4
+        overlay_h = len(info_lines) * line_h + 2 * overlay_pad_y
+        overlay_x = plot_x + 10
+        overlay_y = plot_y + 10
+
+        if overlay_x + overlay_w + 8 <= legend_x:
+            painter.fillRect(overlay_x, overlay_y, overlay_w, overlay_h, QColor(17, 22, 29, 210))
+            painter.setPen(QPen(QColor("#3b4d63"), 1))
+            painter.drawRect(overlay_x, overlay_y, overlay_w, overlay_h)
+            for idx, (text, color) in enumerate(info_lines):
+                painter.setPen(color)
+                painter.drawText(
+                    overlay_x + overlay_pad_x,
+                    overlay_y + overlay_pad_y + idx * line_h,
+                    overlay_w - 2 * overlay_pad_x,
+                    line_h,
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    text,
+                )
 
         if not has_drawn:
             painter.setPen(QColor("#63758a"))
@@ -606,13 +701,13 @@ class EcgVisualizerWindow(QMainWindow):
         self.lead_status_label.setStyleSheet("font-weight: 600;")
 
         status_row.addWidget(self.conn_status_label)
-        status_row.addSpacing(20)
+        status_row.addSpacing(14)
         status_row.addWidget(self.rx_count_label)
-        status_row.addSpacing(20)
+        status_row.addSpacing(14)
         status_row.addWidget(self.buffer_info_label)
-        status_row.addSpacing(20)
+        status_row.addSpacing(14)
         status_row.addWidget(self.lead_status_label)
-        status_row.addSpacing(24)
+        status_row.addSpacing(16)
 
         self.show_raw_check = QCheckBox("Show RAW (P0.29)")
         self.show_raw_check.setChecked(True)
@@ -621,9 +716,13 @@ class EcgVisualizerWindow(QMainWindow):
         self.show_filt_check.setChecked(True)
         self.show_filt_check.setStyleSheet("color: #0284c7; font-weight: 600;")
         status_row.addWidget(self.show_raw_check)
-        status_row.addSpacing(12)
+        status_row.addSpacing(10)
         status_row.addWidget(self.show_filt_check)
         status_row.addStretch(1)
+
+        self.view_info_label = QLabel()
+        self.view_info_label.setStyleSheet("color: #0f766e; font-weight: 600;")
+        status_row.addWidget(self.view_info_label)
 
         raw_stats_row = QHBoxLayout()
         raw_tag = QLabel("RAW (P0.29):")
@@ -688,6 +787,8 @@ class EcgVisualizerWindow(QMainWindow):
         self.reset_zoom_button.clicked.connect(self.plot_widget.reset_zoom)
         self.pause_button.clicked.connect(self.toggle_pause)
         self.clear_button.clicked.connect(self.clear_data)
+        self.plot_widget.on_view_changed = self._update_view_info_label
+        self._update_view_info_label(self.plot_widget.get_display_metrics())
 
     def refresh_ports(self):
         selected_name = self.port_combo.currentData()
@@ -831,9 +932,25 @@ class EcgVisualizerWindow(QMainWindow):
             line, self.rx_line_buffer = self.rx_line_buffer.split("\n", 1)
             self._process_line(line)
 
+    def _update_view_info_label(self, metrics):
+        if metrics["split_channels"]:
+            samples_part = (
+                f"RAW {metrics['raw_count']}|FILT {metrics['filt_count']}/{metrics['vis_max']} smp"
+            )
+        else:
+            samples_part = f"{metrics['drawn_count']}/{metrics['vis_max']} smp"
+
+        text = (
+            f"View: {metrics['drawn_seconds']:.2f}/{metrics['window_seconds']:.2f}s "
+            f"({samples_part} | {metrics['major_div_text']}/div)"
+        )
+        if self.view_info_label.text() != text:
+            self.view_info_label.setText(text)
+
     def on_visibility_changed(self):
         self.plot_widget.show_raw = self.show_raw_check.isChecked()
         self.plot_widget.show_filt = self.show_filt_check.isChecked()
+        self._update_view_info_label(self.plot_widget.get_display_metrics())
         self.plot_widget.update()
 
     def on_filter_config_changed(self):
@@ -860,6 +977,7 @@ class EcgVisualizerWindow(QMainWindow):
             vis_n = min(len(filt_filtered_all), 50)
             self._update_filt_stats_from_mv(filt_filtered_all[-vis_n:])
 
+        self._update_view_info_label(self.plot_widget.get_display_metrics())
         self.plot_widget.update()
 
     def _update_raw_stats_from_mv(self, mv_values):
