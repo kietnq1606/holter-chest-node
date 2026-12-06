@@ -21,10 +21,10 @@ P1.02 - miso
 P1.07 - mosi
 --------------
 Switch 4
-P0.10 - sw1 
-P1.11 - sw2
-P1.13 - sw3
-P1.15 - sw4
+P0.10 - sw4
+P1.11 - sw3
+P1.13 - sw2
+P1.15 - sw1
 -------------
 Battery Monitoring 
 P0.31 - bat
