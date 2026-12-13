@@ -31,18 +31,6 @@ P0.31 - bat
 --------------
 Bandpass filter
 P0.02 - out-filter (analog signal)
--------------
-74HC4053D/S400118
-P0.06 - SEL_PULSE
-P1.06 - SEL_CAL
-
-Mode 
-SEL_CAL SEL_PULSE     mode         Điện áp vi sai      
-1           x        Đo ecg gốc 
-1           x    
-0           0        calibrate       0 mV
-0           1        calibrate       +1 mV
-
 */
 
 #include <zephyr/dt-bindings/adc/nrf-saadc.h>
@@ -99,13 +87,10 @@ SEL_CAL SEL_PULSE     mode         Điện áp vi sai
         status = "okay";                        /* Enable device */
     };
 
-    /* Battery and filtered ECG inputs, and calibration control outputs. */
+    /* Battery and filtered ECG inputs. */
     zephyr,user {
         io-channels = <&adc 1>, <&adc 2>;
         io-channel-names = "battery", "filtered-ecg";
-
-        sel-cal-gpios = <&gpio1 6 GPIO_ACTIVE_HIGH>;
-        sel-pulse-gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
     };
 
 

@@ -1,12 +1,13 @@
 #define DT_DRV_COMPAT adi_ad8232
 
-#include "ad8232.h"
+#include "saadc_acq.h"
 #include <errno.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/adc.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/init.h>
 #include <zephyr/irq.h>
+#include <zephyr/sys/atomic.h>
 #include <nrfx.h>
 #include <nrfx_saadc.h>
 #include <nrfx_timer.h>
@@ -15,13 +16,23 @@
 #define AD8232_SAMPLE_RATE     500U
 #define AD8232_TIMER_HZ        1000000U
 #define AD8232_BUFFER_SAMPLES  50U
+#define AD8232_SCAN_CHANNELS   2U
+#define AD8232_DMA_SAMPLES     (AD8232_BUFFER_SAMPLES * AD8232_SCAN_CHANNELS)
 #define AD8232_BUFFER_COUNT    2U
 #define AD8232_STOP_TIMEOUT_US 1000U
+
+
 /* Resolve io-channels = <&adc N> to the controller and its channel@N settings. */
 #define AD8232_ADC_NODE(inst)  DT_IO_CHANNELS_CTLR(DT_DRV_INST(inst))
 #define AD8232_CHANNEL(inst) \
     DT_CHILD(AD8232_ADC_NODE(inst), \
              UTIL_CAT(channel_, DT_IO_CHANNELS_INPUT(DT_DRV_INST(inst))))
+/* Resolve zephyr,user "battery" io-channel on the shared SAADC. */
+#define AD8232_USER_NODE       DT_PATH(zephyr_user)
+#define AD8232_BAT_ADC_NODE    DT_IO_CHANNELS_CTLR_BY_NAME(AD8232_USER_NODE, battery)
+#define AD8232_BAT_CHANNEL_ID  DT_IO_CHANNELS_INPUT_BY_NAME(AD8232_USER_NODE, battery)
+#define AD8232_BAT_CHANNEL \
+    DT_CHILD(AD8232_BAT_ADC_NODE, UTIL_CAT(channel_, AD8232_BAT_CHANNEL_ID))
 
 /* The nRF52840 has one SAADC and nrfx has one SAADC callback context. */
 BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) == 1);
@@ -46,6 +57,8 @@ struct ad8232_config {
     struct gpio_dt_spec lo_minus;
     nrfx_analog_input_t input;
     uint8_t channel_id;
+    nrfx_analog_input_t bat_input;
+    uint8_t bat_channel_id;
 };
 
 /* Mutable state for this device instance, accessed through dev->data. */
@@ -56,12 +69,13 @@ struct ad8232_data {
     /* Queue backing memory holds notifications, not ECG samples. */
     char ready_storage[AD8232_BUFFER_COUNT * sizeof(struct ad8232_ready_event)]
         __aligned(4);
-    /* 2 * 50 * 2 = 200 bytes; each buffer represents 100 ms at 500 Hz. */
-    nrf_saadc_value_t samples[AD8232_BUFFER_COUNT][AD8232_BUFFER_SAMPLES]
+    /* 2 * 100 * 2 = 400 bytes; interleaved [ECG, BAT] pairs for 100 ms at 500 Hz. */
+    nrf_saadc_value_t samples[AD8232_BUFFER_COUNT][AD8232_DMA_SAMPLES]
         __aligned(4);
     enum buffer_owner owner[AD8232_BUFFER_COUNT];
     nrfx_gppi_handle_t sample_link;  /* TIMER COMPARE -> SAADC SAMPLE. */
     nrfx_gppi_handle_t restart_link; /* SAADC END -> SAADC START. */
+    atomic_t bat_raw;       /* Latest 12-bit battery count, or -1 before first read. */
     int error;              /* Latched fault returned by buffer_get(). */
     bool running;           /* Sampling triggers and callbacks are active. */
     bool saadc_initialized; /* Cleanup may still be needed after sampling stops. */
@@ -123,9 +137,9 @@ static void ad8232_saadc_callback(const nrfx_saadc_evt_t *event)
                 break;
             }
         }
-        /* Accept only complete 50-sample blocks previously assigned to DMA. */
+        /* Accept only complete 50-pair [ECG, BAT] blocks previously assigned to DMA. */
         if (index == AD8232_BUFFER_COUNT ||
-            event->data.done.size != AD8232_BUFFER_SAMPLES ||
+            event->data.done.size != AD8232_DMA_SAMPLES ||
             data->owner[index] != BUFFER_DMA) {
             stream_fault(data, -EIO);
             return;
@@ -153,13 +167,10 @@ static void ad8232_saadc_callback(const nrfx_saadc_evt_t *event)
 }
 
 /* Only this driver owns SAADC; GPIO lead-off access remains independent. */
-static int prepare_saadc(const struct device *dev)
+static int prepare_saadc_channels(struct ad8232_data *data,
+                                  const nrfx_saadc_channel_t *channels,
+                                  uint8_t channel_count)
 {
-    const struct ad8232_config *config = dev->config;
-    struct ad8232_data *data = dev->data;
-    nrfx_saadc_channel_t channel =
-        NRFX_SAADC_DEFAULT_CHANNEL_SE(config->input, config->channel_id);
-
     int err = nrfx_saadc_init(DT_IRQ(AD8232_ADC_NODE(0), priority));
     if (err != 0) {
         /* Do not uninitialize SAADC if another owner made init fail. */
@@ -167,14 +178,7 @@ static int prepare_saadc(const struct device *dev)
     }
     data->saadc_initialized = true;
 
-    /* Match the calibrated DT path: internal 0.6 V, gain 1/6, acquisition 10 us.
-     * 12-bit raw scale: 0.6 / (1/6) / 4096 = 878.90625 uV/count at ADC input.
-     * The driver returns raw counts; baseline and ECG gain stay in the application.
-     */
-    channel.channel_config.gain = NRF_SAADC_GAIN1_6;
-    channel.channel_config.reference = NRF_SAADC_REFERENCE_INTERNAL;
-    channel.channel_config.acq_time = NRF_SAADC_ACQTIME_10US;
-    err = nrfx_saadc_channels_config(&channel, 1);
+    err = nrfx_saadc_channels_config(channels, channel_count);
     if (err == 0) {
         /* SAADC offset calibration is not AD8232 analog gain calibration. */
         err = nrfx_saadc_offset_calibrate(NULL);
@@ -185,6 +189,41 @@ static int prepare_saadc(const struct device *dev)
         data->saadc_initialized = false;
     }
     return err;
+}
+
+static int prepare_saadc_single(struct ad8232_data *data,
+                                nrfx_analog_input_t input,
+                                uint8_t channel_id,
+                                nrf_saadc_acqtime_t acq_time)
+{
+    nrfx_saadc_channel_t channel = NRFX_SAADC_DEFAULT_CHANNEL_SE(input, channel_id);
+
+    channel.channel_config.gain = NRF_SAADC_GAIN1_6;
+    channel.channel_config.reference = NRF_SAADC_REFERENCE_INTERNAL;
+    channel.channel_config.acq_time = acq_time;
+    return prepare_saadc_channels(data, &channel, 1);
+}
+
+static int prepare_saadc_scan(const struct device *dev)
+{
+    const struct ad8232_config *config = dev->config;
+    struct ad8232_data *data = dev->data;
+    nrfx_saadc_channel_t channels[AD8232_SCAN_CHANNELS] = {
+        NRFX_SAADC_DEFAULT_CHANNEL_SE(config->input, config->channel_id),
+        NRFX_SAADC_DEFAULT_CHANNEL_SE(config->bat_input, config->bat_channel_id),
+    };
+
+    /* Match DT scale: internal 0.6 V, gain 1/6 (878.90625 uV/count at 12-bit). */
+    channels[0].channel_config.gain = NRF_SAADC_GAIN1_6;
+    channels[0].channel_config.reference = NRF_SAADC_REFERENCE_INTERNAL;
+    channels[0].channel_config.acq_time = NRF_SAADC_ACQTIME_10US;
+
+    /* Longer acquisition time accommodates high-impedance battery dividers. */
+    channels[1].channel_config.gain = NRF_SAADC_GAIN1_6;
+    channels[1].channel_config.reference = NRF_SAADC_REFERENCE_INTERNAL;
+    channels[1].channel_config.acq_time = NRF_SAADC_ACQTIME_40US;
+
+    return prepare_saadc_channels(data, channels, AD8232_SCAN_CHANNELS);
 }
 
 /* Serialize lifecycle calls with control; protect DMA ownership with irq_lock. */
@@ -267,7 +306,7 @@ static int ad8232_start_impl(const struct device *dev)
     if (err != 0) {
         goto out;
     }
-    err = prepare_saadc(dev);
+    err = prepare_saadc_scan(dev);
     if (err != 0) {
         goto out;
     }
@@ -276,9 +315,9 @@ static int ad8232_start_impl(const struct device *dev)
     /* SAMPLE comes from TIMER/PPI; END->START is also a hardware PPI link. */
     advanced.internal_timer_cc = 0;
     advanced.start_on_end = false;
-    err = nrfx_saadc_advanced_mode_set(BIT(config->channel_id),
-                                      NRF_SAADC_RESOLUTION_12BIT,
-                                      &advanced, ad8232_saadc_callback);
+    err = nrfx_saadc_advanced_mode_set(
+        BIT(config->channel_id) | BIT(config->bat_channel_id),
+        NRF_SAADC_RESOLUTION_12BIT, &advanced, ad8232_saadc_callback);
     if (err != 0) {
         (void)stop_locked(data);
         goto out;
@@ -292,7 +331,7 @@ static int ad8232_start_impl(const struct device *dev)
     nrfx_timer_clear(&data->timer);
     /* Prime both DMA destinations before enabling periodic sample triggers. */
     for (size_t i = 0; i < AD8232_BUFFER_COUNT; i++) {
-        err = nrfx_saadc_buffer_set(data->samples[i], AD8232_BUFFER_SAMPLES);
+        err = nrfx_saadc_buffer_set(data->samples[i], AD8232_DMA_SAMPLES);
         if (err != 0) {
             break;
         }
@@ -368,13 +407,28 @@ static int ad8232_buffer_get_impl(const struct device *dev,
     } else if (data->owner[event.index] != BUFFER_READY) {
         err = -EIO;
     } else {
-        /* Return the original buffer without copying its 100-byte payload. */
+        /* Transfer ownership before de-interleaving outside irq_lock(). */
         data->owner[event.index] = BUFFER_CALLER;
-        buffer->samples = data->samples[event.index];
-        buffer->count = AD8232_BUFFER_SAMPLES;
         err = 0;
     }
     irq_unlock(key);
+
+    if (err == 0) {
+        int32_t bat_sum = 0;
+
+        /* Hardware scan writes [ECG, BAT] pairs (channel_id < bat_channel_id).
+         * In-place compaction is safe because 2*i >= i for all i >= 0.
+         */
+        for (size_t i = 0; i < AD8232_BUFFER_SAMPLES; i++) {
+            data->samples[event.index][i] = data->samples[event.index][2U * i];
+            bat_sum += data->samples[event.index][2U * i + 1U];
+        }
+        int32_t bat_avg = bat_sum / (int32_t)AD8232_BUFFER_SAMPLES;
+
+        atomic_set(&data->bat_raw, (bat_avg < 0) ? 0 : bat_avg);
+        buffer->samples = data->samples[event.index];
+        buffer->count = AD8232_BUFFER_SAMPLES;
+    }
     k_mutex_unlock(&data->control);
     return err;
 }
@@ -413,7 +467,7 @@ static int ad8232_buffer_release_impl(const struct device *dev,
         err = -EOVERFLOW;
     } else {
         /* Protect nrfx state from the ISR; never reuse a buffer before release. */
-        err = nrfx_saadc_buffer_set(data->samples[index], AD8232_BUFFER_SAMPLES);
+        err = nrfx_saadc_buffer_set(data->samples[index], AD8232_DMA_SAMPLES);
         if (err == 0) {
             data->owner[index] = BUFFER_DMA;
             nrfx_gppi_conn_enable(data->restart_link);
@@ -450,7 +504,8 @@ static int ad8232_read_raw_impl(const struct device *dev, int16_t *value)
         err = -EBUSY;
         goto out;
     }
-    err = prepare_saadc(dev);
+    err = prepare_saadc_single(data, config->input, config->channel_id,
+                               NRF_SAADC_ACQTIME_10US);
     if (err != 0) {
         goto out;
     }
@@ -570,8 +625,66 @@ static int ad8232_init(const struct device *dev)
     return 0;
 }
 
+static int saadc_acq_read_bat_impl(const struct device *dev, uint16_t *value)
+{
+    const struct ad8232_config *config = dev->config;
+    struct ad8232_data *data = dev->data;
+    nrf_saadc_value_t raw __aligned(4) = 0;
+    int err = 0;
+
+    if (value == NULL) {
+        return -EINVAL;
+    }
+    if (k_is_in_isr()) {
+        return -EWOULDBLOCK;
+    }
+
+    k_mutex_lock(&data->control, K_FOREVER);
+    if (data->running) {
+        atomic_val_t cached = atomic_get(&data->bat_raw);
+
+        if (cached < 0) {
+            err = -EAGAIN;
+        } else {
+            *value = (uint16_t)cached;
+        }
+        goto out;
+    }
+
+    /* Stopped: SAADC is idle; local sample avoids touching caller-held ECG RAM. */
+    if (data->saadc_initialized) {
+        err = -EBUSY;
+        goto out;
+    }
+    err = prepare_saadc_single(data, config->bat_input, config->bat_channel_id,
+                               NRF_SAADC_ACQTIME_40US);
+    if (err != 0) {
+        goto out;
+    }
+    err = nrfx_saadc_simple_mode_set(BIT(config->bat_channel_id),
+                                     NRF_SAADC_RESOLUTION_12BIT,
+                                     NRF_SAADC_OVERSAMPLE_DISABLED, NULL);
+    if (err == 0) {
+        err = nrfx_saadc_buffer_set(&raw, 1);
+    }
+    if (err == 0) {
+        err = nrfx_saadc_mode_trigger();
+    }
+    if (err == 0) {
+        int16_t clamped = (raw < 0) ? 0 : raw;
+
+        atomic_set(&data->bat_raw, clamped);
+        *value = (uint16_t)clamped;
+    }
+    nrfx_saadc_uninit();
+    data->saadc_initialized = false;
+out:
+    k_mutex_unlock(&data->control);
+    return err;
+}
+
 /* Public header wrappers dispatch through this device-specific function table. */
-static DEVICE_API(ad8232, ad8232_api) = {
+static DEVICE_API(saadc_acq, saadc_acq_api) = {
     .read_raw = ad8232_read_raw_impl,
     .get_lo_plus = ad8232_get_lo_plus_impl,
     .get_lo_minus = ad8232_get_lo_minus_impl,
@@ -579,6 +692,7 @@ static DEVICE_API(ad8232, ad8232_api) = {
     .stop = ad8232_stop_impl,
     .buffer_get = ad8232_buffer_get_impl,
     .buffer_release = ad8232_buffer_release_impl,
+    .read_bat = saadc_acq_read_bat_impl,
 };
 
 /* Validate the DT settings rather than silently changing calibration scale.
@@ -597,18 +711,29 @@ static DEVICE_API(ad8232, ad8232_api) = {
                  ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 10)); \
     BUILD_ASSERT(DT_PROP(AD8232_CHANNEL(inst), zephyr_input_positive) < 8); \
     BUILD_ASSERT(DT_IO_CHANNELS_INPUT(DT_DRV_INST(inst)) < 8); \
+    BUILD_ASSERT(DT_SAME_NODE(AD8232_BAT_ADC_NODE, AD8232_ADC_NODE(inst))); \
+    BUILD_ASSERT(DT_IO_CHANNELS_INPUT(DT_DRV_INST(inst)) < AD8232_BAT_CHANNEL_ID); \
+    BUILD_ASSERT(DT_STRING_TOKEN(AD8232_BAT_CHANNEL, zephyr_gain) == ADC_GAIN_1_6); \
+    BUILD_ASSERT(DT_STRING_TOKEN(AD8232_BAT_CHANNEL, zephyr_reference) == ADC_REF_INTERNAL); \
+    BUILD_ASSERT(DT_PROP(AD8232_BAT_CHANNEL, zephyr_resolution) == 12); \
+    BUILD_ASSERT(!DT_PROP_OR(AD8232_BAT_CHANNEL, zephyr_differential, 0)); \
+    BUILD_ASSERT(DT_PROP(AD8232_BAT_CHANNEL, zephyr_input_positive) < 8); \
+    BUILD_ASSERT(AD8232_BAT_CHANNEL_ID < 8); \
     BUILD_ASSERT(DT_NODE_HAS_STATUS(DT_PHANDLE(DT_DRV_INST(inst), sample_timer), reserved)); \
     static struct ad8232_data ad8232_data_##inst = { \
         .timer = NRFX_TIMER_INSTANCE(DT_REG_ADDR( \
             DT_PHANDLE(DT_DRV_INST(inst), sample_timer))), \
+        .bat_raw = ATOMIC_INIT(-1), \
     }; \
     static const struct ad8232_config ad8232_config_##inst = { \
         .lo_plus = GPIO_DT_SPEC_INST_GET(inst, lo_plus_gpios), \
         .lo_minus = GPIO_DT_SPEC_INST_GET(inst, lo_minus_gpios), \
         .input = (nrfx_analog_input_t)DT_PROP(AD8232_CHANNEL(inst), zephyr_input_positive), \
         .channel_id = DT_IO_CHANNELS_INPUT(DT_DRV_INST(inst)), \
+        .bat_input = (nrfx_analog_input_t)DT_PROP(AD8232_BAT_CHANNEL, zephyr_input_positive), \
+        .bat_channel_id = AD8232_BAT_CHANNEL_ID, \
     }; \
     DEVICE_DT_INST_DEFINE(inst, ad8232_init, NULL, &ad8232_data_##inst, \
-                          &ad8232_config_##inst, POST_KERNEL, 51, &ad8232_api);
+                          &ad8232_config_##inst, POST_KERNEL, 51, &saadc_acq_api);
 
 DT_INST_FOREACH_STATUS_OKAY(DRIVER_DEFINE)

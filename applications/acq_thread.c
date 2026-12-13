@@ -1,5 +1,5 @@
 #include "acq_thread.h"
-#include "ad8232.h"
+#include "saadc_acq.h"
 #include "bmi323_i2c.h"
 #include "storage.h"
 #include "tracking_system.h"

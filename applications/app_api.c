@@ -5,8 +5,9 @@
 #include "acq_thread.h"
 #include "storage_thread.h"
 #include "ble_thread.h"
-#include "signal_mux.h"
 #include "storage.h"
+#include "debug_io.h"
+#include "battery_monitor.h"
 #include "tracking_system.h"
 
 
@@ -59,10 +60,12 @@ int system_init(void)
         return err;
     }
 
-    /* Select ECG electrodes and disable the reference; calibration is external.
-     * Acquisition must allow analog settling before accepting ECG samples.
-     */
-    err = signal_mux_init();
+    err = debug_io_init();
+    if (err != 0) {
+        return err;
+    }
+
+    err = battery_monitor_init();
     if (err != 0) {
         return err;
     }
@@ -140,5 +143,6 @@ void system_run(){
     k_thread_start(&acq_tcb);
     k_thread_start(&ble_tcb);
     TRK_START();
+    battery_monitor_start();
 
 }
