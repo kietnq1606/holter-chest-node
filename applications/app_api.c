@@ -4,7 +4,7 @@
 #include <zephyr/kernel.h>
 #include "acq_thread.h"
 #include "storage_thread.h"
-#include "ble_thread.h"
+#include "usb_thread.h"
 #include "storage.h"
 #include "debug_io.h"
 #include "battery_monitor.h"
@@ -13,17 +13,17 @@
 
 #define ACQ_STACK_SIZE     1024
 #define STORAGE_STACK_SIZE 1536
-#define BLE_STACK_SIZE     2048
+#define USB_STACK_SIZE     2048
 
 /* Lower values have higher priority. */
 #define ACQ_PRIORITY       4
 #define STORAGE_PRIORITY   6
-#define BLE_APP_PRIORITY   5
+#define USB_APP_PRIORITY   5
 
 /* Allocate a separate static stack for each thread. */
 K_THREAD_STACK_DEFINE(acq_stack, ACQ_STACK_SIZE);
 K_THREAD_STACK_DEFINE(storage_stack, STORAGE_STACK_SIZE);
-K_THREAD_STACK_DEFINE(ble_stack, BLE_STACK_SIZE);
+K_THREAD_STACK_DEFINE(usb_stack, USB_STACK_SIZE);
 
 K_MUTEX_DEFINE(storage_lock);
 
@@ -38,7 +38,7 @@ K_MSGQ_DEFINE(ready_queue, sizeof(uint8_t *), 2, __alignof__(uint8_t *));
 /* Kernel thread control blocks. */
 static struct k_thread acq_tcb;
 static struct k_thread storage_tcb;
-static struct k_thread ble_tcb;
+static struct k_thread usb_tcb;
 /* Lifecycle calls are main-thread-only; never seed or start the pool twice. */
 static bool system_initialized;
 static bool system_started;
@@ -70,8 +70,10 @@ int system_init(void)
         return err;
     }
 
-    /* Currently returns void; change this API to propagate BLE errors. */
-    ble_thread_init();
+    err = usb_thread_init();
+    if (err != 0) {
+        return err;
+    }
 
     /* Queue copies pointers only. Each static buffer enters the pool once. */
     uint8_t *buffer = buffer_a;
@@ -127,12 +129,12 @@ void system_run(){
     );
 
     k_thread_create(
-        &ble_tcb,
-        ble_stack,
-        K_THREAD_STACK_SIZEOF(ble_stack),
-        ble_thread,
+        &usb_tcb,
+        usb_stack,
+        K_THREAD_STACK_SIZEOF(usb_stack),
+        usb_thread,
         &storage_lock, NULL, NULL,
-        BLE_APP_PRIORITY,
+        USB_APP_PRIORITY,
         0,
         K_FOREVER
     );
@@ -141,7 +143,7 @@ void system_run(){
     k_thread_start(&storage_tcb);
     /* Acquisition starts immediately and waits when no free buffer is available. */
     k_thread_start(&acq_tcb);
-    k_thread_start(&ble_tcb);
+    k_thread_start(&usb_tcb);
     TRK_START();
     battery_monitor_start();
 

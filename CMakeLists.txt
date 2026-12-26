@@ -7,18 +7,18 @@ target_sources(app PRIVATE
     #test/eraseAll_flash.c
     #test/readAll_flash.c
     #test/test_bat_handler.c
-    test/test_ble_speed.c
-    #core/main.c
+    #test/test_usb_speed.c
+    core/main.c
     applications/app_api.c
     applications/acq_thread.c
     applications/storage_thread.c
-    applications/ble_thread.c
+    applications/usb_thread.c
     drivers/saadc_acq/saadc_acq.c
     drivers/bmi323/bmi323_i2c.c
     services/debug_io/debug_io.c
     services/battery/battery_monitor.c
     services/storage_service/storage.c
-    services/ble_service/nus.c
+    services/usb_service/usb_cdc.c
     services/tracking/tracking_system.c
 )
 target_include_directories(app PRIVATE
@@ -28,7 +28,7 @@ target_include_directories(app PRIVATE
     drivers/bmi323
     services/debug_io
     services/battery
-    services/ble_service
     services/storage_service
+    services/usb_service
     services/tracking
 )

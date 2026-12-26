@@ -23,7 +23,7 @@ static struct {
 static struct {
     struct k_msgq *free_queue; /* Buffer pointers available to acquisition. */
     struct k_msgq *ready_queue; /* Filled buffer pointers handed over by acquisition. */
-    struct k_mutex *storage_lock; /* Serializes Flash and metadata access with BLE. */
+    struct k_mutex *storage_lock; /* Serializes Flash and metadata access with USB. */
     uint8_t *active_buffer; /* Owned until committed and returned to free_queue. */
     bool storage_locked; /* Retry a failed unlock without repeating the write. */
 } storage_thread_resources;
@@ -137,7 +137,7 @@ static void storage_wait_write_ready_handler(void)
 {
     storage_app_flags.storage_ready = false;
 
-    /* Wait for BLE and serialize the space check with writes and erases. */
+    /* Wait for USB and serialize the space check with writes and erases. */
     int err;
 
     if (storage_thread_resources.storage_locked) {
@@ -157,7 +157,7 @@ static void storage_wait_write_ready_handler(void)
     storage_thread_resources.storage_locked = true;
     err = storage_check_write_space();
     if (err != 0) {
-        /* BLE needs this mutex to erase storage and make room. */
+        /* USB needs this mutex to erase storage and make room. */
         int unlock_err = k_mutex_unlock(storage_thread_resources.storage_lock);
         if (unlock_err != 0) {
             printk("Storage: space check failed (%d), unlock failed (%d)\n",
@@ -203,7 +203,7 @@ static void storage_write_data_handler(void){
             TRK_EVENT("STG", "INF", "WRITE_OK", (int32_t)(data_size / STORAGE_BLOCK_SIZE));
         }
     }
-    /* Release after each write, including failures, so BLE can acquire it. */
+    /* Release after each write, including failures, so USB can acquire it. */
     if (storage_thread_resources.storage_locked) {
         int err = k_mutex_unlock(storage_thread_resources.storage_lock);
         if (err != 0) {
