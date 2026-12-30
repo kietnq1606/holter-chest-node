@@ -15,7 +15,7 @@
 
 #define AD8232_SAMPLE_RATE     500U
 #define AD8232_TIMER_HZ        1000000U
-#define AD8232_BUFFER_SAMPLES  50U
+#define AD8232_BUFFER_SAMPLES  250U
 #define AD8232_SCAN_CHANNELS   2U
 #define AD8232_DMA_SAMPLES     (AD8232_BUFFER_SAMPLES * AD8232_SCAN_CHANNELS)
 #define AD8232_BUFFER_COUNT    2U
@@ -69,7 +69,7 @@ struct ad8232_data {
     /* Queue backing memory holds notifications, not ECG samples. */
     char ready_storage[AD8232_BUFFER_COUNT * sizeof(struct ad8232_ready_event)]
         __aligned(4);
-    /* 2 * 100 * 2 = 400 bytes; interleaved [ECG, BAT] pairs for 100 ms at 500 Hz. */
+    /* 2 * 500 * 2 = 2000 bytes; interleaved [ECG, BAT] pairs for 500 ms at 500 Hz. */
     nrf_saadc_value_t samples[AD8232_BUFFER_COUNT][AD8232_DMA_SAMPLES]
         __aligned(4);
     enum buffer_owner owner[AD8232_BUFFER_COUNT];

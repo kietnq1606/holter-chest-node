@@ -17,6 +17,9 @@ target_sources(app PRIVATE
     drivers/bmi323/bmi323_i2c.c
     services/debug_io/debug_io.c
     services/battery/battery_monitor.c
+    services/ble_service/nus.c
+    services/lead_monitor/lead_monitor.c
+    services/posture/posture.c
     services/storage_service/storage.c
     services/usb_service/usb_cdc.c
     services/tracking/tracking_system.c
@@ -28,6 +31,9 @@ target_include_directories(app PRIVATE
     drivers/bmi323
     services/debug_io
     services/battery
+    services/ble_service
+    services/lead_monitor
+    services/posture
     services/storage_service
     services/usb_service
     services/tracking

@@ -8,6 +8,7 @@
 #include "storage.h"
 #include "debug_io.h"
 #include "battery_monitor.h"
+#include "lead_monitor.h"
 #include "tracking_system.h"
 
 
@@ -66,6 +67,11 @@ int system_init(void)
     }
 
     err = battery_monitor_init();
+    if (err != 0) {
+        return err;
+    }
+
+    err = lead_monitor_init();
     if (err != 0) {
         return err;
     }
@@ -146,5 +152,6 @@ void system_run(){
     k_thread_start(&usb_tcb);
     TRK_START();
     battery_monitor_start();
+    lead_monitor_start();
 
 }

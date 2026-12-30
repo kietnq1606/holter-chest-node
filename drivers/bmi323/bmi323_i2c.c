@@ -13,8 +13,12 @@
 #define BMI323_CHIP_ID_VALUE       0x43
 #define BMI323_I2C_DUMMY_BYTES     2U
 #define BMI323_SAMPLE_WORDS        6U
+#define BMI323_ACCEL_WORDS         3U
+#define BMI323_FIFO_BURST_SAMPLES  16U
 #define BMI323_RESET_DELAY_MS      2U
 #define BMI323_SENSOR_STARTUP_MS   50U
+#define BMI323_INIT_MAX_RETRIES    5U
+#define BMI323_INIT_RETRY_DELAY_MS 20U
 
 struct bmi323_config {
     /* I2C bus and sensor address from devicetree. */
@@ -129,6 +133,88 @@ static int bmi323_set_data_ready_callback_impl(const struct device *dev,
     return 0;
 }
 
+static int bmi323_fifo_flush_impl(const struct device *dev)
+{
+    const struct bmi323_config *config = dev->config;
+
+    return bmi323_write_word(config,
+                             IMU_BOSCH_BMI323_REG_FIFO_CTRL,
+                             IMU_BOSCH_BMI323_FIFO_CTRL_FLUSH);
+}
+
+static int bmi323_read_fifo_accel_impl(const struct device *dev,
+                                       struct bmi323_accel_sample *samples,
+                                       size_t max_samples,
+                                       size_t *out_count)
+{
+    const struct bmi323_config *config = dev->config;
+    uint8_t buf[BMI323_I2C_DUMMY_BYTES +
+                (BMI323_FIFO_BURST_SAMPLES * BMI323_ACCEL_WORDS * sizeof(uint16_t))];
+    uint16_t fill_reg = 0U;
+    int ret;
+
+    if ((samples == NULL) || (out_count == NULL) || (max_samples == 0U)) {
+        return -EINVAL;
+    }
+
+    *out_count = 0U;
+
+    ret = bmi323_read_words(config, IMU_BOSCH_BMI323_REG_FIFO_FILL_LVL, &fill_reg, 1U);
+    if (ret != 0) {
+        (void)i2c_recover_bus(config->i2c.bus);
+        return ret;
+    }
+
+    size_t words = fill_reg & IMU_BOSCH_BMI323_FIFO_FILL_LVL_MASK;
+    size_t remaining = words / BMI323_ACCEL_WORDS;
+
+    if (remaining == 0U) {
+        return 0;
+    }
+    if (remaining > max_samples) {
+        remaining = max_samples;
+    }
+
+    size_t valid = 0U;
+
+    /* Drain FIFO in bounded bursts to keep stack usage small on acq_thread. */
+    while (remaining > 0U) {
+        size_t chunk = (remaining > BMI323_FIFO_BURST_SAMPLES) ?
+                       BMI323_FIFO_BURST_SAMPLES : remaining;
+        size_t read_len = BMI323_I2C_DUMMY_BYTES +
+                          (chunk * BMI323_ACCEL_WORDS * sizeof(uint16_t));
+
+        ret = i2c_burst_read_dt(&config->i2c, IMU_BOSCH_BMI323_REG_FIFO_DATA, buf, read_len);
+        if (ret != 0) {
+            (void)i2c_recover_bus(config->i2c.bus);
+            *out_count = valid;
+            return ret;
+        }
+
+        for (size_t i = 0U; i < chunk; ++i) {
+            const uint8_t *p = &buf[BMI323_I2C_DUMMY_BYTES +
+                                    (i * BMI323_ACCEL_WORDS * sizeof(uint16_t))];
+            uint16_t wx = sys_get_le16(p);
+            uint16_t wy = sys_get_le16(p + 2U);
+            uint16_t wz = sys_get_le16(p + 4U);
+
+            if ((wx == 0x8000U) || (wy == 0x8000U) || (wz == 0x8000U)) {
+                continue;
+            }
+
+            samples[valid].x = (int16_t)wx;
+            samples[valid].y = (int16_t)wy;
+            samples[valid].z = (int16_t)wz;
+            valid++;
+        }
+
+        remaining -= chunk;
+    }
+
+    *out_count = valid;
+    return 0;
+}
+
 static int bmi323_init(const struct device *dev)
 {
     const struct bmi323_config *config = dev->config;
@@ -163,8 +249,16 @@ static int bmi323_init(const struct device *dev)
 
     k_msleep(10);
 
-    /* Verify the device before changing its configuration. */
-    ret = bmi323_read_words(config, IMU_BOSCH_BMI323_REG_CHIP_ID, &value, 1U);
+    /* Verify the device before changing its configuration; recover stuck I2C if needed. */
+    ret = -EIO;
+    for (unsigned int attempt = 0U; attempt < BMI323_INIT_MAX_RETRIES; ++attempt) {
+        ret = bmi323_read_words(config, IMU_BOSCH_BMI323_REG_CHIP_ID, &value, 1U);
+        if (ret == 0 && (value & 0x00FFU) == BMI323_CHIP_ID_VALUE) {
+            break;
+        }
+        (void)i2c_recover_bus(config->i2c.bus);
+        k_msleep(BMI323_INIT_RETRY_DELAY_MS);
+    }
     if (ret != 0) {
         printk("BMI323: CHIP_ID read failed (%d)\n", ret);
         return ret;
@@ -187,20 +281,23 @@ static int bmi323_init(const struct device *dev)
 
     k_msleep(BMI323_RESET_DELAY_MS);
 
-    /* 12.5 Hz low-power, +/-4 g; zero averaging bits mean one sample. */
-    value = IMU_BOSCH_BMI323_REG_VALUE(ACC_CONF, ODR, HZ12P5) |
+    value = IMU_BOSCH_BMI323_REG_VALUE(ACC_CONF, ODR, HZ100) |
             IMU_BOSCH_BMI323_REG_VALUE(ACC_CONF, RANGE, G4) |
-            IMU_BOSCH_BMI323_REG_VALUE(ACC_CONF, MODE, LPWR);
+            IMU_BOSCH_BMI323_REG_VALUE(ACC_CONF, MODE, NORM);
     ret = bmi323_write_word(config, IMU_BOSCH_BMI323_REG_ACC_CONF, value);
     if (ret != 0) {
         return ret;
     }
 
-    /* 12.5 Hz low-power, +/-500 dps, without internal averaging. */
-    value = IMU_BOSCH_BMI323_REG_VALUE(GYRO_CONF, ODR, HZ12P5) |
-            IMU_BOSCH_BMI323_REG_VALUE(GYRO_CONF, RANGE, DPS500) |
-            IMU_BOSCH_BMI323_REG_VALUE(GYRO_CONF, MODE, LPWR);
+    value = IMU_BOSCH_BMI323_REG_VALUE(GYRO_CONF, MODE, DIS);
     ret = bmi323_write_word(config, IMU_BOSCH_BMI323_REG_GYRO_CONF, value);
+    if (ret != 0) {
+        return ret;
+    }
+
+    ret = bmi323_write_word(config,
+                            IMU_BOSCH_BMI323_REG_FIFO_CONF,
+                            IMU_BOSCH_BMI323_FIFO_CONF_ACC_EN);
     if (ret != 0) {
         return ret;
     }
@@ -233,7 +330,13 @@ static int bmi323_init(const struct device *dev)
     }
 
     k_msleep(BMI323_SENSOR_STARTUP_MS);
-    printk("BMI323: ready, accel=4g gyro=500dps ODR=12.5Hz low-power polling\n");
+
+    ret = bmi323_fifo_flush_impl(dev);
+    if (ret != 0) {
+        return ret;
+    }
+
+    printk("BMI323: ready, accel=4g ODR=100Hz FIFO\n");
 
     return 0;
 }
@@ -241,6 +344,8 @@ static int bmi323_init(const struct device *dev)
 static DEVICE_API(bmi323, bmi323_api) = {
     .read_raw_sample = bmi323_read_raw_sample_impl,
     .set_data_ready_callback = bmi323_set_data_ready_callback_impl,
+    .read_fifo_accel = bmi323_read_fifo_accel_impl,
+    .fifo_flush = bmi323_fifo_flush_impl,
 };
 
 #define BMI323_DEFINE(inst)                                         \
