@@ -19,3 +19,9 @@ Sử dụng ứng dụng **HolterSync (USB)** để tải dữ liệu `.bin` t�
 Sử dụng ứng dụng **Holter ECG Viewer** để hiển thị tín hiệu ECG, tư thế, sự kiện từ file `.bin` và xuất báo cáo PDF:
 
 - **Repository:** https://github.com/kietnq1606/ecg_viewer
+
+## Ứng dụng đánh dấu sự kiện bất thường (Holter Event Marker - Android)
+
+Sử dụng ứng dụng **Holter Event Marker** trên Android để kết nối BLE tới thiết bị Holter và nhấn nút đánh dấu thời điểm cảm thấy bất thường:
+
+- **Repository:** https://github.com/kietnq1606/button_app
